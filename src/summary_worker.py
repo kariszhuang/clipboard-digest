@@ -1,22 +1,21 @@
 import os
 import time
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from openai import OpenAI
 from concurrent.futures import ThreadPoolExecutor
 from rapidfuzz import fuzz
 from typing import List, Dict, Any
 from config.env_validate import validate_env
+from src.db import connect, session, TIMESTAMP_FORMAT
 from src.utils.text_processing import extract_json, truncate_middle
 
 
-# Load configuration from .env
-validate_env()
+# Load configuration from .env (validated in main, so importing stays side-effect free)
 load_dotenv()
 
 # Configuration constants
-DB_PATH: str = os.getenv("DB_PATH", "data/clipboard.db")
 SUMMARY_TRIGGER_LEN: int = int(os.getenv("SUMMARY_TRIGGER_LEN", "200"))
 POLL_INTERVAL: int = int(os.getenv("POLL_INTERVAL", "20"))
 MAX_SUMMARY_THREADS = int(os.getenv("MAX_SUMMARY_THREADS", "1"))
@@ -52,48 +51,23 @@ SUMMARY_MAX_TOKENS: int = int(os.getenv("SUMMARY_MAX_TOKENS", "300"))
 SUMMARY_TEMPERATURE: float = float(os.getenv("SUMMARY_TEMPERATURE", "0.1"))
 SUMMARY_MAX_TRIES: int = int(os.getenv("SUMMARY_MAX_TRIES", "2"))
 
-# Initialize OpenAI client
-client: OpenAI | None = None
-try:
-    client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_API_BASE_URL)
-except Exception as e:
-    print(
-        f"Error initializing OpenAI client: {e}. Please check your API key and base URL."
-    )
+SUMMARIZING = "summarizing..."
+FAIL = "FAIL"
+
+_client: OpenAI | None = None
 
 
-def init_db(conn: sqlite3.Connection):
-    """Initialize the database with required tables"""
-    c = conn.cursor()
-    # Enable foreign key constraints
-    conn.execute("PRAGMA foreign_keys = ON")
-
-    # Create tables if they don't exist
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS clipboard (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TEXT NOT NULL,
-        content TEXT NOT NULL,
-        summary TEXT,
-        type TEXT,
-        group_id INTEGER
-    )
-    """)
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS clipboard_groups (
-        from_id INTEGER NOT NULL,
-        to_id INTEGER NOT NULL,
-        similarity REAL NOT NULL,
-        group_id INTEGER NOT NULL,
-        PRIMARY KEY (from_id, to_id),
-        FOREIGN KEY (from_id) REFERENCES clipboard(id),
-        FOREIGN KEY (to_id)   REFERENCES clipboard(id),
-        FOREIGN KEY (group_id) REFERENCES clipboard(id)
-    )
-    """)
-
-    conn.commit()
+def get_client() -> OpenAI | None:
+    """Create the OpenAI-compatible client on first use."""
+    global _client
+    if _client is None:
+        try:
+            _client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_API_BASE_URL)
+        except Exception as e:
+            print(
+                f"Error initializing OpenAI client: {e}. Please check your API key and base URL."
+            )
+    return _client
 
 
 def default_process(text):
@@ -112,15 +86,14 @@ def update_entry_with_group(
     conn: sqlite3.Connection,
     entry_id: int,
     group_id: int,
-    summary: str = "",
-    entry_type: str = "",
+    summary: str,
+    entry_type: str,
     similar_to_id: int | None = None,
     similarity_score: float | None = None,
 ):
     """Update an entry with group information and optionally log similarity"""
     cursor = conn.cursor()
 
-    # Update the entry
     cursor.execute(
         "UPDATE clipboard SET summary = ?, type = ?, group_id = ? WHERE id = ?",
         (summary, entry_type, group_id, entry_id),
@@ -140,22 +113,17 @@ def update_entry_with_group(
     conn.commit()
 
 
-def get_data_window_constraints():
+def get_data_window_constraints() -> tuple[str, int]:
     """
-    Calculate the constraints for the data window:
-    - Entries from the last 48 hours, or
-    - The latest 1000 entries, whichever results in fewer entries
+    Data window for summarization: entries from the last 48 hours,
+    capped at the latest 1000 entries.
 
-    Returns a tuple of (timestamp_cutoff, max_entries)
+    The cutoff uses the same UTC format as stored timestamps, so the SQL
+    string comparison is exact (a local-time cutoff would shift the window
+    by the timezone offset).
     """
-    # Calculate timestamp 48 hours ago
-    cutoff_time = datetime.now() - timedelta(hours=48)
-    cutoff_timestamp = cutoff_time.isoformat()
-
-    # Set maximum number of entries to consider
-    max_entries = 1000
-
-    return (cutoff_timestamp, max_entries)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+    return cutoff.strftime(TIMESTAMP_FORMAT), 1000
 
 
 def find_similar_entries(
@@ -166,36 +134,26 @@ def find_similar_entries(
     min_length: int = 0,
     limit: int = 1000,
     cutoff_time: str | None = None,
-    require_summary: bool = False,
 ) -> Dict[str, Any] | None:
     """
-    Find entries in the database that are similar to the given content.
-    Uses two-step similarity detection:
-    1. First filters database entries by content length
-    2. Then performs detailed similarity analysis on potential matches
+    Find an entry similar to `content` whose summary can be reused.
 
-    Args:
-        conn: Database connection
-        content: Content to compare against
-        min_similarity: Minimum similarity threshold (0-100)
-        clip_id: Current clip ID to exclude from search
-        min_length: Minimum content length to consider
-        limit: Maximum number of entries to check
-        cutoff_time: Only consider entries after this timestamp
-        require_summary: If True, only return entries with non-null summaries
+    Only candidates with a usable summary (or one in progress) are considered.
+    Matching an unsummarized entry used to copy its empty summary, which left
+    the new entry with summary '' forever; matching a failed one spread 'FAIL'.
 
-    Returns:
-        Dictionary with similar entry data or None if no similar entry found
+    Returns a dict with the similar entry's data, or None.
     """
-    cursor = conn.cursor()
-
-    # Calculate minimum content length if not provided
     if min_length <= 0:
         min_length = max(1, round(len(content) * min_similarity / 100))
 
-    # Build the query
-    query = "SELECT id, content, summary, type, group_id FROM clipboard WHERE LENGTH(content) >= ?"
-    params: List[str | int] = [min_length]
+    query = """
+        SELECT id, content, summary, type, group_id FROM clipboard
+        WHERE LENGTH(content) >= ?
+          AND summary IS NOT NULL AND summary != ''
+          AND COALESCE(type, '') != ?
+    """
+    params: List[str | int] = [min_length, FAIL]
 
     if cutoff_time:
         query += " AND timestamp >= ?"
@@ -205,24 +163,12 @@ def find_similar_entries(
         query += " AND id != ?"
         params.append(clip_id)
 
-    if require_summary:
-        query += " AND summary IS NOT NULL"
-
     query += " ORDER BY timestamp DESC LIMIT ?"
     params.append(limit)
 
-    # Find potential candidates
-    cursor.execute(query, params)
-    candidates = cursor.fetchall()
-
-    # Check each candidate for similarity
-    for (
-        other_id,
-        other_content,
-        other_summary,
-        other_type,
-        other_group_id,
-    ) in candidates:
+    for other_id, other_content, other_summary, other_type, other_group_id in conn.execute(
+        query, params
+    ).fetchall():
         if not other_content or not other_content.strip():
             continue
 
@@ -244,106 +190,69 @@ def check_group_for_summary(conn: sqlite3.Connection, clip_id: int, group_id: in
     """
     Check if there's an existing summary in the same group that can be reused.
 
-    Args:
-        conn: Database connection
-        clip_id: ID of the entry to check
-        group_id: Group ID to check for summaries
-
     Returns:
-        (summary, type) tuple or None if no summary available in group
+        (summary, type) tuple, (SUMMARIZING, "") if a member is in progress,
+        or None if nothing in the group can be reused
     """
     if group_id is None:
         return None
 
-    cursor = conn.cursor()
-
-    # Check for completed summaries in the same group
-    cursor.execute(
+    result = conn.execute(
         """
-        SELECT c2.summary, c2.type 
-        FROM clipboard c2
-        WHERE c2.group_id = ? 
-          AND c2.id != ?
-          AND c2.summary IS NOT NULL 
-          AND c2.summary != 'summarizing...'
+        SELECT summary, type FROM clipboard
+        WHERE group_id = ? AND id != ?
+          AND summary IS NOT NULL AND summary NOT IN ('', ?)
+          AND COALESCE(type, '') != ?
         LIMIT 1
         """,
-        (group_id, clip_id),
-    )
-    result = cursor.fetchone()
+        (group_id, clip_id, SUMMARIZING, FAIL),
+    ).fetchone()
     if result:
         return result
 
-    # Check if any group member is being summarized
-    cursor.execute(
-        """
-        SELECT 1 
-        FROM clipboard c2
-        WHERE c2.group_id = ? 
-          AND c2.id != ?
-          AND c2.summary = 'summarizing...'
-        LIMIT 1
-        """,
-        (group_id, clip_id),
-    )
-    if cursor.fetchone():
-        return ("summarizing...", "")
+    if conn.execute(
+        "SELECT 1 FROM clipboard WHERE group_id = ? AND id != ? AND summary = ? LIMIT 1",
+        (group_id, clip_id, SUMMARIZING),
+    ).fetchone():
+        return (SUMMARIZING, "")
 
     return None
 
 
 def check_parent_summary(conn: sqlite3.Connection) -> int:
     """
-    Updates entries in the 'clipboard' table that are marked as 'summarizing...'
-    and have a parent entry (group_id) with a completed summary. The function
-    replaces the 'summarizing...' status with the parent's summary and type.
+    Resolve entries waiting on their group's root entry ('summarizing...'):
+    - root finished: copy its summary and type
+    - root failed: detach the entry so it gets summarized on its own
 
-    Args:
-        conn (sqlite3.Connection): A connection object to the SQLite database.
-
-    Returns:
-        int: The number of entries that were updated.
+    Returns the number of entries updated.
     """
     updated_count = 0
-    cursor = conn.cursor()
-
-    # Find entries marked as summarizing that have a group_id
-    cursor.execute(
+    waiting = conn.execute(
         """
-        SELECT c1.id, c1.group_id
+        SELECT c1.id, c2.summary, c2.type
         FROM clipboard c1
-        WHERE c1.summary = 'summarizing...'
-        AND c1.group_id IS NOT NULL
-        """
-    )
-    summarizing_entries = cursor.fetchall()
+        JOIN clipboard c2 ON c2.id = c1.group_id
+        WHERE c1.summary = ?
+          AND c1.id != c2.id
+          AND c2.summary IS NOT NULL
+          AND c2.summary != ?
+        """,
+        (SUMMARIZING, SUMMARIZING),
+    ).fetchall()
 
-    for entry_id, group_id in summarizing_entries:
-        # Check if the parent (group) entry has a completed summary
-        cursor.execute(
-            """
-            SELECT c2.summary, c2.type
-            FROM clipboard c2 
-            WHERE c2.id = ?
-            AND c2.summary IS NOT NULL
-            AND c2.summary != 'summarizing...'
-            """,
-            (group_id,),
-        )
-        parent = cursor.fetchone()
-
-        if parent:
-            # Update this entry with the parent's summary
-            summary, entry_type = parent
-            cursor.execute(
-                """
-                UPDATE clipboard
-                SET summary = ?, type = ?
-                WHERE id = ?
-                """,
+    for entry_id, summary, entry_type in waiting:
+        if entry_type == FAIL or not summary:
+            conn.execute(
+                "UPDATE clipboard SET summary = NULL, type = NULL, group_id = NULL WHERE id = ?",
+                (entry_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE clipboard SET summary = ?, type = ? WHERE id = ?",
                 (summary, entry_type, entry_id),
             )
-            updated_count += 1
+        updated_count += 1
 
     if updated_count > 0:
         conn.commit()
@@ -351,169 +260,169 @@ def check_parent_summary(conn: sqlite3.Connection) -> int:
     return updated_count
 
 
+def request_summary(content: str) -> str:
+    """Call the LLM, retrying with backoff. Returns raw text ('' on failure)."""
+    client = get_client()
+    if client is None:
+        return ""
+
+    for attempt in range(1, SUMMARY_MAX_TRIES + 1):
+        try:
+            response = client.chat.completions.create(
+                model=SUMMARY_MODEL,
+                messages=[
+                    {"role": "system", "content": SUMMARY_PROMPT},
+                    {
+                        "role": "user",
+                        "content": truncate_middle(content) + SUMMARY_FINAL_REMINDER,
+                    },
+                ],
+                temperature=SUMMARY_TEMPERATURE,
+                max_tokens=SUMMARY_MAX_TOKENS,
+            )
+            raw = response.choices[0].message.content or ""
+            if raw.strip():
+                return raw
+            print(f"⚠️ Empty response (attempt {attempt}/{SUMMARY_MAX_TRIES})")
+        except Exception as e:
+            print(f"❌ LLM error (attempt {attempt}/{SUMMARY_MAX_TRIES}): {e}")
+        if attempt < SUMMARY_MAX_TRIES:
+            time.sleep(2**attempt)
+    return ""
+
+
+def parse_summary(raw: str) -> tuple[str, str]:
+    """Pull (type, summary) out of the LLM reply; ('FAIL', 'FAIL') if unusable."""
+    try:
+        type_val = extract_json(raw, "type").strip()
+        content_val = extract_json(raw, "content").strip()
+    except Exception as e:
+        print(f"❌ Error parsing JSON: {e}")
+        return FAIL, FAIL
+    if not type_val or not content_val:
+        return FAIL, FAIL
+    return type_val, content_val
+
+
 def summarize_and_store(clip_id: int, content: str) -> None:
     """Fetch a summary from AI and write it back to the DB."""
-    if client is None:
-        print("OpenAI client not initialized. Skipping LLM insights.")
-        return
+    raw = request_summary(content)
+    type_val, content_val = parse_summary(raw)
+    if type_val == FAIL:
+        print(f"❌ Could not summarize clip {clip_id}; marked as {FAIL}")
+    else:
+        print(f"✅ Summarized clip {clip_id}: [{type_val}] {content_val[:80]}")
 
-    try:
-        response = client.chat.completions.create(
-            model=SUMMARY_MODEL,
-            messages=[
-                {"role": "system", "content": SUMMARY_PROMPT},
-                {
-                    "role": "user",
-                    "content": truncate_middle(content) + SUMMARY_FINAL_REMINDER,
-                },
-            ],
-            temperature=SUMMARY_TEMPERATURE,
-            max_tokens=SUMMARY_MAX_TOKENS,
-        )
-        raw: str = response.choices[0].message.content or ""
-
-    except Exception as e:
-        print(f"❌ Error calling LLM for clip {clip_id}:", e)
-        raw = ""
-
-    # attempt to pull out the two fields
-    print(raw)
-    try:
-        type_val: str = extract_json(raw, "type").strip() or "FAIL"
-        content_val: str = extract_json(raw, "content").strip() or "FAIL"
-    except Exception as e:
-        print(f"❌ Error parsing JSON for clip {clip_id}:", e)
-        type_val, content_val = str(e), str(e)
-
-    # write both into your table
-    with sqlite3.connect(DB_PATH) as conn:
+    with session() as conn:
         conn.execute(
             "UPDATE clipboard SET summary = ?, type = ? WHERE id = ?",
             (content_val, type_val, clip_id),
         )
-        conn.commit()
+
+
+def process_next_entry(conn: sqlite3.Connection, executor: ThreadPoolExecutor) -> bool:
+    """
+    Handle the oldest entry that still needs a summary.
+    Returns False when there is nothing to do.
+
+    Order of strategies:
+    1. Reuse a summary from the entry's existing group
+    2. Reuse a summary from similar content (fuzzy match)
+    3. Ask the LLM
+    """
+    cutoff_time, max_entries = get_data_window_constraints()
+
+    row = conn.execute(
+        """
+        SELECT id, content, group_id FROM clipboard
+        WHERE summary IS NULL
+          AND LENGTH(content) > ?
+          AND timestamp >= ?
+        ORDER BY id ASC LIMIT 1
+        """,
+        (SUMMARY_TRIGGER_LEN, cutoff_time),
+    ).fetchone()
+
+    if not row:
+        return False
+
+    clip_id, content, group_id = row
+
+    if group_id is not None:
+        group_result = check_group_for_summary(conn, clip_id, group_id)
+        if group_result:
+            summary, type_val = group_result
+            update_entry_with_group(conn, clip_id, group_id, summary, type_val)
+            print(f"♻️ Reused existing summary from group {group_id} for entry {clip_id}")
+            return True
+
+    similar = find_similar_entries(
+        conn,
+        content,
+        SIMILARITY_THRESHOLD,
+        clip_id,
+        limit=max_entries,
+        cutoff_time=cutoff_time,
+    )
+
+    if similar:
+        # Join the similar entry's group (or start one rooted at it)
+        root_group_id = similar["group_id"] or similar["id"]
+        score_value = round(float(similar["score"]), 1)
+        update_entry_with_group(
+            conn,
+            clip_id,
+            root_group_id,
+            similar["summary"],
+            similar["type"] or "",
+            similar["id"],
+            score_value,
+        )
+        print(f"♻️ Reused content in entry {similar['id']} (similarity: {score_value:.1f}%)")
+        return True
+
+    print(f"🤖 Generating new summary for entry {clip_id}...")
+    conn.execute(
+        "UPDATE clipboard SET summary = ? WHERE id = ?", (SUMMARIZING, clip_id)
+    )
+    conn.commit()
+    executor.submit(summarize_and_store, clip_id, content)
+    return True
 
 
 def poll_and_summarize() -> None:
-    """
-    Main worker function that continuously polls the database
-    for new entries that need summarization.
-
-    Process:
-    1. Look for entries marked as "summarizing..." that can inherit from parents
-    2. Find entries needing summarization within the time/entry limit window
-    3. Check if the entry belongs to a group and reuse summaries when possible
-    4. Check for similar content to reuse existing summaries
-    5. Generate new summaries using AI as a last resort
-    """
-    conn = sqlite3.connect(DB_PATH)
-    init_db(conn)
-    cursor = conn.cursor()
+    """Continuously poll the database for entries that need summarization."""
+    conn = connect()
     executor = ThreadPoolExecutor(max_workers=MAX_SUMMARY_THREADS)
 
     try:
-        # Recover stuck entries
-        cursor.execute(
-            "UPDATE clipboard SET summary = NULL WHERE summary = 'summarizing...'"
+        # Recover entries left in progress by a previous run, and entries that
+        # older versions left with an empty summary (they were never retried)
+        conn.execute(
+            "UPDATE clipboard SET summary = NULL WHERE summary = ? OR summary = ''",
+            (SUMMARIZING,),
         )
         conn.commit()
 
         while True:
-            # Check if any 'summarizing...' entries can inherit from parent
             updated = check_parent_summary(conn)
             if updated > 0:
                 print(f"✅ Updated {updated} entries with inherited summaries")
 
-            # Get data window constraints
-            cutoff_time, max_entries = get_data_window_constraints()
-
-            # Find entries needing summaries
-            cursor.execute(
-                """
-                SELECT id, content, group_id FROM clipboard 
-                WHERE summary IS NULL 
-                AND LENGTH(content) > ?
-                AND timestamp >= ?
-                ORDER BY id ASC LIMIT ?
-                """,
-                (SUMMARY_TRIGGER_LEN, cutoff_time, max_entries),
-            )
-            row = cursor.fetchone()
-
-            if not row:
+            if not process_next_entry(conn, executor):
                 time.sleep(POLL_INTERVAL)
-                continue
-
-            clip_id, content, group_id = row
-
-            # If entry already has a group, check for existing summaries in that group
-            if group_id is not None:
-                group_result = check_group_for_summary(conn, clip_id, group_id)
-                if group_result:
-                    summary, type_val = group_result
-                    update_entry_with_group(conn, clip_id, group_id, summary, type_val)
-                    print(
-                        f"♻️ Reused existing summary from group {group_id} for entry {clip_id}"
-                    )
-                    continue
-
-            # Strategy 1: Check for similar content across entries
-            similar = find_similar_entries(
-                conn,
-                content,
-                SIMILARITY_THRESHOLD,
-                clip_id,
-                limit=max_entries,
-                cutoff_time=cutoff_time,
-            )
-
-            if similar:
-                try:
-                    similar_id = similar["id"]
-                    similar_group_id = similar["group_id"]
-
-                    # Use the group_id from the similar entry if it has one,
-                    # otherwise use the similar entry's own ID as the group_id.
-                    root_group_id = similar_group_id or similar_id
-
-                    # Round similarity score to 1 decimal place
-                    score_value = round(float(similar["score"]), 1)
-
-                    update_entry_with_group(
-                        conn,
-                        clip_id,
-                        root_group_id,
-                        similar["summary"] or "",
-                        similar["type"] or "",
-                        similar_id,
-                        score_value,
-                    )
-
-                    print(
-                        f"♻️ Reused content in entry {similar_id} (similarity: {score_value:.1f}%)"
-                    )
-                    continue
-                except (ValueError, TypeError) as e:
-                    print(f"⚠️ Error processing similar entry: {e}")
-                    # Fall through to AI summary if we had an error
-
-            # Strategy 3: Generate new summary using AI
-            print(f"🤖 Generating new summary for entry {clip_id}...")
-            cursor.execute(
-                "UPDATE clipboard SET summary = 'summarizing...' WHERE id = ?",
-                (clip_id,),
-            )
-            conn.commit()
-            executor.submit(summarize_and_store, clip_id, content)
 
     except KeyboardInterrupt:
         print("\n🛑 Shutting down summary worker...")
-        exit(0)
     finally:
-        if executor:
-            executor.shutdown(wait=True)
+        executor.shutdown(wait=True)
         conn.close()
 
 
-if __name__ == "__main__":
+def main() -> None:
+    validate_env()
     poll_and_summarize()
+
+
+if __name__ == "__main__":
+    main()

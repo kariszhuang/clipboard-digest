@@ -6,3 +6,4 @@ python-dotenv
 pytz
 rapidfuzz
 tzlocal
+pyobjc-framework-Cocoa ; sys_platform == "darwin"

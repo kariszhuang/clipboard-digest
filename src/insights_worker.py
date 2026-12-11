@@ -1,5 +1,6 @@
+import argparse
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import pytz
 import os
 import re
@@ -11,18 +12,22 @@ from config.env_validate import validate_env
 import numpy as np
 from dotenv import load_dotenv
 import json
+from src.db import session, TIMESTAMP_FORMAT
+from src.report import compute_stats, render_markdown, save_report
 from src.utils.text_processing import extract_json_block
 
-# Load configuration from .env
-validate_env()
-load_dotenv(override=True)
+# Load configuration from .env (validated in main, so importing stays side-effect free)
+load_dotenv()
 
-try:
-    LOCAL_TIMEZONE_STR: str = os.getenv("LOCAL_TIMEZONE", get_localzone_name())
-except Exception:
-    LOCAL_TIMEZONE_STR: str = os.getenv("LOCAL_TIMEZONE", "America/Chicago")
+def _detect_timezone() -> str:
+    try:
+        return get_localzone_name()
+    except Exception:
+        return "America/Chicago"
 
-DB_PATH: str = os.getenv("DB_PATH", "data/clipboard.db")
+
+LOCAL_TIMEZONE_STR: str = os.getenv("LOCAL_TIMEZONE") or _detect_timezone()
+
 HOURS_TO_ANALYZE: int = int(os.getenv("HOURS_TO_ANALYZE", "24"))
 
 # Time Proximity Algorithm Configuration
@@ -83,7 +88,7 @@ INSIGHTS_LLM_SCHEMA_DEFINITION: Dict[str, Dict[str, Any]] = {
     "keywords": {
         "type": "list",
         "schema": ["<EMOJI> Activity"],
-        "exmple": ["🔐 OAuth2 Flow Debugging", "📚 Quantum Mechanics Problem Set"],
+        "example": '["🔐 OAuth2 Flow Debugging", "📚 Quantum Mechanics Problem Set"]',
         "comment": "// 1-3 labels highlighting today's key activities. Use **emoji-prefixed** and **specific** labels, each 1-5 words. Avoid vague terms like 'work' or 'study'.",
     },
     "pattern": {
@@ -99,70 +104,43 @@ INSIGHTS_LLM_SCHEMA_DEFINITION: Dict[str, Dict[str, Any]] = {
 }
 
 
-try:
-    client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_API_BASE_URL)
-except Exception as e:
-    print(
-        f"Error initializing OpenAI client: {e}. Please check your API key and base URL."
-    )
-    client = None
+def make_client() -> OpenAI | None:
+    try:
+        return OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_API_BASE_URL)
+    except Exception as e:
+        print(
+            f"Error initializing OpenAI client: {e}. Please check your API key and base URL."
+        )
+        return None
 
 
 # --- Helper Functions ---
 
 
-def db_connect(db_path: str) -> Tuple[sqlite3.Connection, sqlite3.Cursor]:
-    """
-    Establishes a connection to the SQLite database.
-
-    Parameters:
-    - db_path: Path to the SQLite database file
-
-    Returns:
-    - A tuple containing the database connection and cursor objects
-
-    Raises:
-    - sqlite3.Error: If connection to the database fails
-    """
-    try:
-        print(f"Connecting to database at {db_path}...")
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        return conn, cursor
-    except sqlite3.Error as e:
-        print(f"Error connecting to database at {db_path}: {e}")
-        raise
-
-
 def fetch_entries_from_db(
-    cursor: sqlite3.Cursor, hours: int = 24
-) -> Tuple[List[Tuple], datetime]:
+    conn: sqlite3.Connection, start_utc: datetime, end_utc: datetime
+) -> List[Tuple]:
     """
-    Fetches clipboard entries from the database from the last specified hours.
+    Fetches clipboard entries with start_utc <= timestamp < end_utc.
 
-    Parameters:
-    - cursor: An active SQLite cursor object
-    - hours: Number of hours to look back from current time. Default is 24 hours.
+    Bounds are formatted like the stored timestamps (UTC, no offset) so the
+    SQL string comparison is exact.
 
     Returns:
-    - A tuple containing:
-      - List of database entries (each as a tuple of id, timestamp, content, summary, type)
-      - Current UTC datetime object (used for calculating relative times)
+    - List of tuples (id, timestamp, content, summary, type, source_app, redactions)
     """
-    now_utc = datetime.now(timezone.utc)
-    time_cutoff_dt = now_utc - timedelta(hours=hours)
-    time_cutoff_iso_str = time_cutoff_dt.isoformat()
-
-    cursor.execute(
+    return conn.execute(
         """
-        SELECT id, timestamp, content, summary, type 
-        FROM clipboard 
-        WHERE timestamp > ? 
-        ORDER BY timestamp ASC
-    """,
-        (time_cutoff_iso_str,),
-    )
-    return cursor.fetchall(), now_utc
+        SELECT id, timestamp, content, summary, type, source_app, redactions
+        FROM clipboard
+        WHERE timestamp >= ? AND timestamp < ?
+        ORDER BY timestamp ASC, id ASC
+        """,
+        (
+            start_utc.astimezone(timezone.utc).strftime(TIMESTAMP_FORMAT),
+            end_utc.astimezone(timezone.utc).strftime(TIMESTAMP_FORMAT),
+        ),
+    ).fetchall()
 
 
 def calculate_adaptive_g_threshold(
@@ -217,14 +195,18 @@ def process_db_entries(
     Processes raw database entries by cleaning types and converting timestamps to local time.
 
     Parameters:
-    - raw_db_entries: List of tuples from database (id, timestamp, content, summary, type)
+    - raw_db_entries: List of tuples from database
+      (id, timestamp, content, summary, type[, source_app, redactions])
     - local_tz_obj: pytz timezone object for converting UTC timestamps to local time
 
     Returns:
     - List of standardized dictionary objects representing processed clipboard entries
     """
     processed_entries_list: List[Dict[str, Any]] = []
-    for db_id, timestamp_str, content, summary, entry_type in raw_db_entries:
+    for row in raw_db_entries:
+        db_id, timestamp_str, content, summary, entry_type = row[:5]
+        source_app = row[5] if len(row) > 5 else None
+        redactions = row[6] if len(row) > 6 else 0
         clean_summary = (
             None
             if summary in ("summarizing...", "FAIL", None, "None", "null")
@@ -262,6 +244,8 @@ def process_db_entries(
                 "content": content,
                 "type": clean_type,
                 "summary": clean_summary,
+                "source_app": source_app,
+                "redactions": redactions or 0,
             }
         )
     return processed_entries_list
@@ -552,7 +536,6 @@ def format_llm_prompt(
         ]  # This is now a list for "list" type, or a string for "str" type
         comment: str = data.get("comment", "")
         example: str = data.get("example", "")
-        print(type(example))
 
         current_field_def_lines = []
         if field_type == "list":
@@ -636,7 +619,7 @@ def get_llm_insights(
         return insights.strip()
     except Exception as e:
         print(f"Error calling OpenAI API: {e}")
-        return f'{{"error": "API call failed", "details": "{str(e)}"}}'
+        return json.dumps({"error": "API call failed", "details": str(e)})
 
 
 def get_original_db_ids_for_task(
@@ -684,182 +667,202 @@ def get_original_db_ids_for_task(
     return sorted(list(original_db_ids_set))
 
 
-def main():
-    """
-    Main function to orchestrate the complete clipboard analysis pipeline.
 
-    Steps:
-    1. Fetch recent entries based on configured time window (24 hrs by default)
-    2. Process and clean the raw database entries
-    3. Calculate adaptive time threshold for proximity grouping
-    4. Group entries by type and form dynamic blocks of untyped content
-    5. Group untyped entries into blocks based on time proximity
-    6. Assign sequential IDs to all entries for LLM processing
-    7. Send the complete LLM prompt with instructions and schema
-    8. Extract and validate the JSON response
-    9. Substitute sequential IDs with original database IDs
+
+def parse_id_expressions(ids: Any) -> List[Union[int, str]]:
+    """Normalize a task's 'ids' field ("1, 5-9, 12", [1, "5-9"], ...) to a list."""
+    if isinstance(ids, list):
+        items = ids
+    elif isinstance(ids, (str, int)):
+        items = str(ids).strip("[] ").split(",")
+    else:
+        return []
+
+    parsed: List[Union[int, str]] = []
+    for item in items:
+        if isinstance(item, int):
+            parsed.append(item)
+            continue
+        part = str(item).strip()
+        if not part:
+            continue
+        if "-" in part:
+            parsed.append(part.replace(" ", ""))
+        else:
+            try:
+                parsed.append(int(part))
+            except ValueError:
+                print(f"Warning: Could not parse task ID '{part}'. Skipping.")
+    return parsed
+
+
+def convert_task_ids(
+    insights: Dict[str, Any], seq_to_db_ids_map: Dict[int, List[int]]
+) -> None:
+    """Replace sequential IDs in insights['tasks'][*]['ids'] with database IDs (in place)."""
+    tasks = insights.get("tasks")
+    if not isinstance(tasks, list):
+        print("No 'tasks' field found in LLM response or not a list.")
+        return
+    for task in tasks:
+        if isinstance(task, dict) and "ids" in task:
+            task["ids"] = get_original_db_ids_for_task(
+                parse_id_expressions(task["ids"]), seq_to_db_ids_map
+            )
+
+
+def resolve_window(
+    local_tz_obj: Any, report_date: date | None, hours: int
+) -> Tuple[datetime, datetime, str]:
     """
-    print(f"Starting clipboard analysis at {datetime.now().isoformat()}")
-    print(f"Using timezone: {LOCAL_TIMEZONE_STR}, DB: {DB_PATH}")
+    Analysis window in UTC plus the report's date label.
+    - With a date: that local calendar day (midnight to midnight).
+    - Otherwise: the last `hours` hours, labeled with today's local date.
+    """
+    if report_date is not None:
+        start_local = local_tz_obj.localize(datetime.combine(report_date, time.min))
+        end_local = local_tz_obj.localize(
+            datetime.combine(report_date + timedelta(days=1), time.min)
+        )
+        return (
+            start_local.astimezone(timezone.utc),
+            end_local.astimezone(timezone.utc),
+            report_date.isoformat(),
+        )
+    end_utc = datetime.now(timezone.utc)
+    start_utc = end_utc - timedelta(hours=hours)
+    return start_utc, end_utc, end_utc.astimezone(local_tz_obj).date().isoformat()
+
+
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate the daily clipboard report (stats + AI insights)."
+    )
+    parser.add_argument(
+        "--date",
+        type=date.fromisoformat,
+        help="Report on this local calendar day (YYYY-MM-DD) instead of the last N hours.",
+    )
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=HOURS_TO_ANALYZE,
+        help=f"Hours to look back when --date is not given (default {HOURS_TO_ANALYZE}).",
+    )
+    parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Only compute local statistics; do not call the LLM.",
+    )
+    parser.add_argument(
+        "--verbose", action="store_true", help="Print the prompt and raw LLM output."
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: List[str] | None = None) -> None:
+    """
+    Orchestrates the daily report:
+    1. Fetch entries in the analysis window and clean them
+    2. Compute local statistics (copies by hour, top apps, types, streaks)
+    3. Group typed entries and time-proximity blocks of untyped entries
+    4. Ask the LLM for tasks / timeline / pattern / recommendation
+    5. Map sequential IDs back to database IDs
+    6. Save to the daily_insights table and write reports/<date>.md
+    """
+    args = parse_args(argv)
+    validate_env()
 
     local_tz_obj = pytz.timezone(LOCAL_TIMEZONE_STR)
+    start_utc, end_utc, report_date = resolve_window(local_tz_obj, args.date, args.hours)
+    start_local = start_utc.astimezone(local_tz_obj).strftime("%Y-%m-%d %H:%M")
+    end_local = end_utc.astimezone(local_tz_obj).strftime("%Y-%m-%d %H:%M")
+    window_label = f"{start_local} → {end_local} ({LOCAL_TIMEZONE_STR})"
+    print(f"Clipboard report for {report_date}: {window_label}")
 
-    # Ensure DB_PATH is absolute or correctly relative from script execution location
-    if not os.path.isabs(DB_PATH) and not os.path.exists(DB_PATH):
-        # Try to construct path relative to the script's directory if DB_PATH is like "data/clipboard.db"
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        potential_db_path = os.path.join(script_dir, DB_PATH)
-        if os.path.exists(potential_db_path):
-            current_db_path = potential_db_path
-            print(f"Relative DB_PATH found at: {current_db_path}")
-        else:
-            # Fallback to original DB_PATH if relative path doesn't exist either
-            current_db_path = DB_PATH
-            print(
-                f"Warning: DB_PATH '{DB_PATH}' might be incorrect or file not found. Trying original path."
-            )
-    else:
-        current_db_path = DB_PATH
-
-    conn, cursor = db_connect(current_db_path)
-
-    try:
-        raw_db_entries, now_utc = fetch_entries_from_db(cursor, hours=HOURS_TO_ANALYZE)
-        start_time_str_local_for_prompt = (
-            (now_utc - timedelta(hours=HOURS_TO_ANALYZE))
-            .astimezone(local_tz_obj)
-            .strftime("%Y-%m-%d %H:%M")
-        )
-
+    with session() as conn:
+        raw_db_entries = fetch_entries_from_db(conn, start_utc, end_utc)
         if not raw_db_entries:
-            print("No clipboard entries found.")
+            print("No clipboard entries found in this window.")
             return
         print(f"Fetched {len(raw_db_entries)} entries.")
+
         all_processed = process_db_entries(raw_db_entries, local_tz_obj)
-        g_threshold = calculate_adaptive_g_threshold(all_processed, DEFAULT_G_SECONDS)
-        typed_groups, untyped_individual = group_processed_entries(all_processed)
-        dynamic_blocks = form_dynamic_untyped_blocks(
-            untyped_individual, g_threshold, TIME_PROXIMITY_NORMALIZATION_FACTOR
-        )
-        master_sorted = build_master_list_for_final_sorting(
-            typed_groups, dynamic_blocks
-        )
-        # Save the mapping from sequential IDs to database IDs
-        seq_to_db_ids_map, prompt_typed, prompt_untyped = (
-            assign_sequential_ids_and_prepare_prompt_data(master_sorted)
-        )
+        stats = compute_stats(all_processed)
 
-        insights_user_prompt = format_llm_prompt(
-            start_time_str_local_for_prompt,
-            LOCAL_TIMEZONE_STR,
-            prompt_typed,
-            prompt_untyped,
-            INSIGHTS_LLM_SCHEMA_DEFINITION,
-        )
+        insights: Dict[str, Any] | None = None
+        if not args.no_llm:
+            insights = generate_insights(all_processed, start_local, args.verbose)
 
-        print("\n--- Generated Prompt for LLM---")
-        print(insights_user_prompt)
-        print("--- End of Prompt Preview ---\n")
-
-        print("\n--- Extracted JSON Schema Definition from Prompt ---")
-        # The schema is now built dynamically, so we extract it from the final prompt for verification
-        # This regex looks for the ```json block specifically for the schema
-        schema_format_match = re.search(
-            r"#### 📐 JSON Schema\s*```json\s*(\{.*?\})\s*```",
-            insights_user_prompt,
-            re.DOTALL,
-        )
-        if schema_format_match:
-            schema_block_in_prompt = schema_format_match.group(1)
-            try:
-                parsed_schema_dict = json.loads(schema_block_in_prompt)
-                print(json.dumps(parsed_schema_dict, indent=2))
-            except json.JSONDecodeError:
-                print("Extracted schema block was:\n", schema_block_in_prompt)
-        else:
-            print(
-                "Could not extract JSON schema block from the prompt using specific regex."
-            )
-        print("--- End of Extracted Schema ---\n")
-
-        if client is None:
-            print("OpenAI client not initialized. Skipping LLM insights.")
-            return
-
-        llm_response_str = get_llm_insights(
-            client,
+        markdown = render_markdown(report_date, stats, insights, window_label)
+        out_file = save_report(
+            conn,
+            report_date,
+            start_utc.strftime(TIMESTAMP_FORMAT),
+            end_utc.strftime(TIMESTAMP_FORMAT),
+            stats,
+            insights,
             INSIGHTS_MODEL,
-            INSIGHTS_MAX_TOKENS,
-            INSIGHTS_SYSTEM_PROMPT,
-            insights_user_prompt,
-            INSIGHTS_TEMPERATURE,
+            markdown,
         )
+    print(f"📝 Report saved to {out_file}")
 
-        print("\n--- LLM Response (Sequential IDs) ---")
-        extracted_llm_json_str = extract_json_block(llm_response_str)
 
-        if extracted_llm_json_str:
-            try:
-                parsed_llm_json = json.loads(extracted_llm_json_str)
-                print("Parsed LLM JSON with sequential IDs:")
-                pretty_llm_json = json.dumps(parsed_llm_json, indent=2)
-                print(pretty_llm_json)
+def generate_insights(
+    all_processed: List[Dict[str, Any]], start_local: str, verbose: bool = False
+) -> Dict[str, Any] | None:
+    """Build the prompt, call the LLM and return parsed insights (DB IDs), or None."""
+    g_threshold = calculate_adaptive_g_threshold(all_processed, DEFAULT_G_SECONDS)
+    typed_groups, untyped_individual = group_processed_entries(all_processed)
+    dynamic_blocks = form_dynamic_untyped_blocks(
+        untyped_individual, g_threshold, TIME_PROXIMITY_NORMALIZATION_FACTOR
+    )
+    master_sorted = build_master_list_for_final_sorting(typed_groups, dynamic_blocks)
+    seq_to_db_ids_map, prompt_typed, prompt_untyped = (
+        assign_sequential_ids_and_prepare_prompt_data(master_sorted)
+    )
 
-                # Convert sequential IDs to original DB IDs
-                if "tasks" in parsed_llm_json and isinstance(
-                    parsed_llm_json["tasks"], list
-                ):
-                    for task in parsed_llm_json["tasks"]:
-                        if isinstance(task, dict) and "ids" in task:
-                            # Handle different types of ID field (string or list)
-                            if isinstance(task["ids"], str):
-                                # Parse string format "[1, 5-9, 12]" to list
-                                try:
-                                    id_str = task["ids"].strip("[]")
-                                    if not id_str:
-                                        continue
-                                    sequential_ids = []
-                                    for part in id_str.split(","):
-                                        part = part.strip()
-                                        if "-" in part:
-                                            sequential_ids.append(
-                                                part
-                                            )  # Keep range format as string
-                                        else:
-                                            sequential_ids.append(int(part))
-                                    # Convert sequential IDs to DB IDs and update task
-                                    task["ids"] = get_original_db_ids_for_task(
-                                        sequential_ids, seq_to_db_ids_map
-                                    )
-                                except ValueError as e:
-                                    print(f"Error parsing task ID string: {e}")
-                            elif isinstance(task["ids"], list):
-                                # Direct list format handling
-                                task["ids"] = get_original_db_ids_for_task(
-                                    task["ids"], seq_to_db_ids_map
-                                )
+    user_prompt = format_llm_prompt(
+        start_local,
+        LOCAL_TIMEZONE_STR,
+        prompt_typed,
+        prompt_untyped,
+        INSIGHTS_LLM_SCHEMA_DEFINITION,
+    )
+    if verbose:
+        print("\n--- Prompt ---\n" + user_prompt + "\n--- End of prompt ---\n")
 
-                    print("\n--- LLM Response (With Original DB IDs) ---")
-                    print(json.dumps(parsed_llm_json, indent=2))
-                else:
-                    print("No 'tasks' field found in LLM response or not a list.")
+    client = make_client()
+    if client is None:
+        return None
 
-            except json.JSONDecodeError as e:
-                print(f"LLM response content was not valid JSON after extraction: {e}")
-                print("Extracted content was:\n", extracted_llm_json_str)
-                print("\nOriginal LLM response was:\n", llm_response_str)
-        else:
-            print("Could not extract a JSON block from LLM response. Displaying raw:")
-            print(llm_response_str)
+    print(f"🤖 Asking {INSIGHTS_MODEL} for insights...")
+    response = get_llm_insights(
+        client,
+        INSIGHTS_MODEL,
+        INSIGHTS_MAX_TOKENS,
+        INSIGHTS_SYSTEM_PROMPT,
+        user_prompt,
+        INSIGHTS_TEMPERATURE,
+    )
+    if verbose:
+        print("\n--- Raw LLM response ---\n" + response + "\n")
 
-    except Exception as e:
-        print(f"An error occurred in main: {e}")
-        import traceback
+    block = extract_json_block(response)
+    if not block:
+        print("Could not extract a JSON block from the LLM response.")
+        return None
+    try:
+        parsed = json.loads(block)
+    except json.JSONDecodeError as e:
+        print(f"LLM response was not valid JSON: {e}")
+        return None
+    if not isinstance(parsed, dict) or "error" in parsed:
+        print(f"LLM insights unavailable: {parsed}")
+        return None
 
-        traceback.print_exc()
-    finally:
-        if "conn" in locals() and conn:
-            conn.close()
+    convert_task_ids(parsed, seq_to_db_ids_map)
+    return parsed
 
 
 if __name__ == "__main__":

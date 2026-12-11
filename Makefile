@@ -1,4 +1,4 @@
-.PHONY: venv freeze freeze-dev install install-dev run type clean update
+.PHONY: venv freeze freeze-dev install install-dev run insights report schedule unschedule test type clean update
 
 # activate venv
 VENV_ACTIVATE = source venv/bin/activate
@@ -6,6 +6,21 @@ VENV_ACTIVATE = source venv/bin/activate
 # run your main script
 run:
 	. ./run_clipdigest.sh
+
+# generate today's report (last 24h); pass ARGS="--date 2025-06-01" etc.
+insights report:
+	./run_clipdigest.sh insights $(ARGS)
+
+# run the daily report automatically (macOS launchd, at REPORT_TIME)
+schedule:
+	scripts/schedule_report.sh install
+
+unschedule:
+	scripts/schedule_report.sh uninstall
+
+# run unit tests
+test:
+	python3 -m pytest -q
 
 # type-check with mypy
 type:

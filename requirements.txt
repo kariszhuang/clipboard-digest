@@ -38,6 +38,10 @@ pydantic==2.11.3
     #   openai
 pydantic-core==2.33.1
     # via pydantic
+pyobjc-core==13.1
+    # via pyobjc-framework-cocoa
+pyobjc-framework-cocoa==13.1 ; sys_platform == "darwin"
+    # via -r requirements.in
 pyperclip==1.9.0
     # via -r requirements.in
 python-dotenv==1.1.0

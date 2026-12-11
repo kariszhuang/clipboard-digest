@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from dotenv import dotenv_values
 
@@ -32,6 +35,17 @@ class EnvVars(BaseModel):
 
     SUMMARY_PROMPT: str | None = None
     SUMMARY_FINAL_REMINDER: str | None = None
+    SUMMARY_MAX_TRIES: int | None = Field(default=None, ge=1, le=10)
+
+    # Privacy
+    PRIVACY_SKIP_CONCEALED: bool | None = None
+    PRIVACY_SKIP_LIKELY_PASSWORDS: bool | None = None
+    PRIVACY_REDACT_SECRETS: bool | None = None
+    PRIVACY_IGNORED_APPS: str | None = None
+
+    # Daily reports
+    REPORTS_DIR: str | None = None
+    REPORT_TIME: str | None = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
 
     @field_validator("OPENAI_API_KEY")
     def api_key_must_not_be_placeholder(cls, v: str | None) -> str:
@@ -48,8 +62,16 @@ class EnvVars(BaseModel):
         return v
 
 
-def validate_env(dotenv_path=".env"):
-    env = dotenv_values(dotenv_path)
+def validate_env(dotenv_path: str | None = None):
+    """Validate .env (from the project root) merged with the process environment."""
+    if dotenv_path is None:
+        dotenv_path = str(Path(__file__).resolve().parents[1] / ".env")
+    env = {
+        **{k: os.environ[k] for k in EnvVars.model_fields if k in os.environ},
+        **dotenv_values(dotenv_path),
+    }
+    # Empty values mean "use the default"
+    env = {k: v for k, v in env.items() if v not in ("", None)}
 
     try:
         EnvVars.model_validate(env)

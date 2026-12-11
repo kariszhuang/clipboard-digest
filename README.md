@@ -9,7 +9,41 @@
 - **Intelligent Content Grouping**: Groups similar content to avoid duplicate summarization and save API costs
 - **Daily Insights**: Creates comprehensive daily reports of your clipboard activity
 - **Flexible Configuration**: Easily configurable through `.env` file with sensible defaults
+- **Privacy Guard**: Skips anything a password manager marks as concealed, ignores clips from apps you list, skips lone password-like strings, and redacts API keys, tokens, private keys and card numbers *before* they are stored or sent to an LLM
+- **Daily Reports**: Saves each day's insights and statistics (copies by hour, top apps, content types, longest focus streak) to the database and to a readable Markdown file in `reports/`, on a schedule if you want
+- **Source App Tracking**: Records which app each clip was copied from (macOS)
 - **Privacy-Focused**: All data remains local in a SQLite database. Supports local LLM (See [`.env.local_llm`](/.env.local_llm))
+
+## Quick Start
+
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env        # then set OPENAI_API_KEY (or use .env.local_llm for Ollama)
+make run                    # clipboard monitor + summary worker
+```
+
+Generate a report any time, or schedule it daily (macOS launchd, at `REPORT_TIME`):
+
+```bash
+make insights                         # last 24 hours -> reports/<today>.md
+make insights ARGS="--date 2025-06-08" # a specific local day
+make insights ARGS="--no-llm"          # statistics only, nothing leaves your machine
+make schedule                          # run every day; `make unschedule` to stop
+```
+
+## Privacy
+
+Everything is checked in `src/privacy.py` before it is written to the database, so a skipped or redacted secret never reaches the summary or insights LLM either.
+
+| Layer | Setting | Default |
+|---|---|---|
+| Skip clips that password managers (1Password, Bitwarden, KeePassXC, macOS Passwords...) mark as [concealed/transient](http://nspasteboard.org) | `PRIVACY_SKIP_CONCEALED` | on |
+| Skip clips copied while an ignored app is in front | `PRIVACY_IGNORED_APPS` | password managers |
+| Skip lone password-like strings | `PRIVACY_SKIP_LIKELY_PASSWORDS` | on |
+| Redact API keys, tokens, JWTs, private keys, URL credentials, `password=...` values and card numbers | `PRIVACY_REDACT_SECRETS` | on |
+
+Concealed-item detection and source-app tracking use PyObjC on macOS (installed from `requirements.txt`); on other platforms the monitor falls back to plain text checks.
 
 ## Example Daily Insights
 
@@ -75,11 +109,20 @@
 }
 ```
 
+## Development
+
+```bash
+pip install -r dev-requirements.txt
+make test   # pytest
+make type   # mypy
+```
+
 ## TODO
 
 - [x] Summary worker (LLM)
 - [x] Group entries with time proximity
 - [x] Insights worker (LLM)
-- [ ] Include cool statistics for daily insights
-- [ ] Table for daily report
+- [x] Include cool statistics for daily insights
+- [x] Table for daily report
+- [x] Privacy guard for passwords and secrets
 - [ ] Build frontend

@@ -1,40 +1,15 @@
 import time
-import pyperclip
 import os
 import hashlib
 import sqlite3
+import pyperclip
 from dotenv import load_dotenv
 from datetime import datetime, timezone
-from pathlib import Path
+from src import macos
+from src.db import session, TIMESTAMP_FORMAT
 from src.log_clipboard import log_to_db
+from src.privacy import guard_clip
 from config.env_validate import validate_env
-
-# Load configuration from .env
-validate_env()
-load_dotenv()
-
-DB_PATH: str = os.getenv("DB_PATH", "data/clipboard.db")
-REFRESH_INTERVAL: float = float(os.getenv("REFRESH_INTERVAL", "2"))
-
-
-def init_db(conn: sqlite3.Connection):
-    """Initialize the database with required tables"""
-    c = conn.cursor()
-    # Enable foreign key constraints
-    conn.execute("PRAGMA foreign_keys = ON")
-
-    # Create clipboard table
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS clipboard (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TEXT NOT NULL,
-        content TEXT NOT NULL,
-        summary TEXT,
-        type TEXT,
-        group_id INTEGER
-    )
-    """)
-    conn.commit()
 
 
 def get_hash(s: str) -> str:
@@ -42,23 +17,19 @@ def get_hash(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
 
-def get_last_clip_hash(db_path: str) -> str:
+def get_last_clip_hash() -> str:
     """Get the hash of the most recent clipboard entry"""
     try:
-        with sqlite3.connect(db_path) as conn:
-            # Initialize the database if needed
-            init_db(conn)
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT content FROM clipboard ORDER BY timestamp DESC LIMIT 1"
-            )
-            row = cursor.fetchone()
+        with session() as conn:
+            row = conn.execute(
+                "SELECT content FROM clipboard ORDER BY timestamp DESC, id DESC LIMIT 1"
+            ).fetchone()
             return get_hash(row[0].strip()) if row else ""
     except sqlite3.OperationalError as e:
         raise RuntimeError(f"Error accessing clipboard database: {e}")
 
 
-def check_clipboard(last_hash: str, refresh_interval: float) -> str:
+def check_clipboard(last_hash: str) -> str:
     """
     Check for new clipboard content and log if changed.
     Returns new hash if clipboard changed, otherwise returns the old hash.
@@ -68,42 +39,62 @@ def check_clipboard(last_hash: str, refresh_interval: float) -> str:
         return last_hash
 
     clip_hash = get_hash(clip.strip())
-    # Check if the hash of the clipboard content has changed
-    if clip_hash != last_hash:
-        # debugging output (first 80 chars)
-        print(f"Copied: {clip[:80]}{'...' if len(clip) > 80 else ''}")
+    if clip_hash == last_hash:
+        return last_hash
 
-        # UTC timestamp in ISO format (to second). e.g. 2025-05-08T20:11:29
-        ts: str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    source_app = macos.frontmost_app()
+    result = guard_clip(clip, macos.pasteboard_types(), source_app)
 
-        # Log the full original clipboard content to the database
-        log_to_db(text=clip, timestamp=ts)
+    if result.text is None:
+        # Remember the hash so the same secret is not re-examined every poll
+        print(f"🔒 Skipped a clip ({result.reason})")
         return clip_hash
 
-    return last_hash
+    preview = result.text[:80].replace("\n", " ")
+    suffix = "..." if len(result.text) > 80 else ""
+    note = f" [{result.redactions} secret(s) redacted]" if result.redactions else ""
+    print(f"Copied{f' from {source_app}' if source_app else ''}: {preview}{suffix}{note}")
+
+    # UTC timestamp in ISO format (to second). e.g. 2025-05-08T20:11:29
+    ts: str = datetime.now(timezone.utc).strftime(TIMESTAMP_FORMAT)
+    log_to_db(
+        text=result.text,
+        timestamp=ts,
+        source_app=source_app,
+        redactions=result.redactions,
+    )
+    return clip_hash
 
 
-def start_monitoring(db_path: str, refresh_interval: float):
+def start_monitoring(refresh_interval: float) -> None:
     """Start the clipboard monitoring loop"""
-
-    # Initialize last hash from database
-    last_hash = get_last_clip_hash(db_path)
+    last_hash = get_last_clip_hash()
+    last_change = macos.pasteboard_change_count()
+    if not macos.AVAILABLE:
+        print(
+            "ℹ️  PyObjC not found: source-app tracking and password-manager "
+            "detection are off (pip install pyobjc-framework-Cocoa)."
+        )
 
     try:
         while True:
-            last_hash = check_clipboard(last_hash, refresh_interval)
+            # On macOS, the pasteboard change counter tells us cheaply whether
+            # anything was copied, so we only read the clipboard when needed.
+            change = macos.pasteboard_change_count()
+            if change is None or change != last_change:
+                last_change = change
+                last_hash = check_clipboard(last_hash)
             time.sleep(refresh_interval)
     except KeyboardInterrupt:
         print("\nStopped clipboard monitoring. Thanks for using ClipboardDigest!")
 
 
-def main():
+def main() -> None:
     """Main entry point for the clipboard monitor"""
-    # Ensure directory exists
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-
-    # Start monitoring clipboard
-    start_monitoring(DB_PATH, REFRESH_INTERVAL)
+    validate_env()
+    load_dotenv()
+    refresh_interval = float(os.getenv("REFRESH_INTERVAL", "1"))
+    start_monitoring(refresh_interval)
 
 
 if __name__ == "__main__":
